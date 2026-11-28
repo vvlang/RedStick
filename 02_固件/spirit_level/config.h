@@ -67,6 +67,7 @@
 #define INVERT_ROLL   0
 #define INVERT_PITCH  0
 #define SWAP_AXES     0
+#define INVERT_BUBBLE 1            // 1 = 气泡浮向较高一端（若发现气泡往低处跑，在 0 和 1 之间切换）
 
 // ===== 开机画面（Milwaukee Logo） =====
 #define BOOT_LOGO_ENABLE  1
@@ -74,11 +75,15 @@
 #define BOOT_LOGO_BG      0xC945 // 经典美沃奇红 #C92A28（想改黑底红字可设 BG=0x0000, FG=0xC945）
 #define BOOT_LOGO_FG      0xFFFF // 纯白 Logo
 
-// ===== 蜂鸣：渐进接近提示 =====
-// 越接近目标角（0° / 45° / 90°），“滴”声越密；到位时放专属“哒—叮”到位音。
-// 有源蜂鸣器只有单一音调，靠「时长 + 快慢」做出层次。
-#define BEEP_CLICK_MS   22     // 接近提示的单次短滴时长（ms）
-#define BEEP_NEAR1_DEG  10.0f  // 进入慢速提示区的偏差角度
-#define BEEP_NEAR2_DEG  5.0f   // 进入快速提示区的偏差角度
-#define BEEP_GAP_SLOW   520    // 慢速间隔（ms）
-#define BEEP_GAP_FAST   190    // 快速间隔（ms）
+// ===== 蜂鸣：对标美沃奇渐进接近提示 + 到位长鸣 =====
+// 越接近目标角（0° / 45° / 90°），“滴”声越密（三档加速）；进入水平 OK 时立即发出到位长鸣。
+// 有源蜂鸣器只有单一音调，靠「频率递增 + 到位长鸣」还原美沃奇体验。
+#define BEEP_CLICK_MS      22     // 接近提示的单次短滴时长（ms）
+#define BEEP_NEAR1_DEG     10.0f  // 一档慢速提示区偏差角度
+#define BEEP_NEAR2_DEG     5.0f   // 二档中速提示区偏差角度
+#define BEEP_NEAR3_DEG     2.5f   // 三档急促提示区偏差角度（临近到位）
+#define BEEP_GAP_SLOW      500    // 一档慢速间隔（ms）
+#define BEEP_GAP_MID       210    // 二档中速间隔（ms）
+#define BEEP_GAP_FAST      100    // 三档急促间隔（ms）
+#define LEVEL_BEEP_MS      550    // 进入水平 OK 时的到位长鸣时长（ms，非阻塞，与 OK 画面同步）
+#define LEVEL_BEEP_HOLD    0      // 0 = 到位长鸣一次后静音（推荐）；1 = 保持水平期间持续长鸣（最长 4 秒防吵）

@@ -34,10 +34,22 @@ static uint8_t imu_fail_cnt = 0;
 static bool imu_lost = false;
 static uint32_t imu_last_retry_ms = 0;
 
-// ===== 硬件三轴零偏（消除 MPU6050 芯片本身的 Zero-G Offset，单位 g） =====
+// ===== 硬件三轴零偏与比例因子（六面/三姿标定，消除 Zero-G 零偏与轴间灵敏度误差） =====
 static float bias_x = 0.0f, bias_y = 0.0f, bias_z = 0.0f;
+static float scale_x = 1.0f, scale_y = 1.0f, scale_z = 1.0f;
 static float cal_p1[3] = {0, 0, 0}, cal_p2[3] = {0, 0, 0}, cal_p3[3] = {0, 0, 0};
 static uint8_t cal_pose_mask = 0;
+
+// ===== 六面标定状态机（自动识别 +X/-X/+Y/-Y/+Z/-Z，静止 1.2 秒自动采集或发 s 手动采集） =====
+// face index: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+static bool six_cal_active = false;
+static uint8_t six_mask = 0;
+static float six_face_val[6][3];
+static int8_t six_hold_face = -1;
+static uint32_t six_hold_start_ms = 0;
+static float six_hold_ref[3] = {0, 0, 0};
+static const uint32_t SIX_HOLD_MS = 1200;
+static const char *SIX_FACE_NAMES[6] = {"+X", "-X", "+Y", "-Y", "+Z", "-Z"};
 
 // ===== 3D 最短弧旋转校准（无万向节死锁：平放、侧立靠墙、任意滚转角校准均精确） =====
 // 使用 Rodrigues 最短弧旋转：a_cal = a + (v × a) + (1 / (1 + c)) * (v × (v × a))
@@ -62,6 +74,8 @@ static bool btn_was_down = false;
 static bool serial_stream = false;
 static uint32_t last_stream_ms = 0;
 static float shown_val_10 = 0.0f;   // 显示用 0.1° 滞回缓存（单位 0.1°）
+static float bubble_px_f = 0.0f;    // 气泡液体阻尼平滑位置（像素）
+static bool bubble_primed = false;
 
 // ===== 预计算静态刻度表（避免每帧重复算 60 次三角函数） =====
 struct TickLine {
@@ -89,7 +103,7 @@ static const uint16_t COL_TEXT      = 0xEF7D;
 static const uint16_t COL_WARN      = 0xFDA0;
 static const uint16_t COL_ERR       = 0xF800;
 
-// ===== 蜂鸣器（非阻塞接近提示 + 到位音） =====
+// ===== 蜂鸣器（非阻塞三档渐进接近提示 + 美沃奇到位长鸣） =====
 static uint32_t buzz_off_ms = 0;
 static uint32_t buzz_next_ms = 0;
 static uint32_t buzz_hold_ms = 0;
@@ -126,15 +140,22 @@ static void buzz_click(uint16_t on_ms, uint16_t gap_ms) {
   buzz_next_ms = now + gap_ms;
 }
 
-// 到位音：短-长「哒—叮」，明显区别于接近的短滴
+// 美沃奇式水平到位提示音（非阻塞长鸣，触发瞬间屏幕同步变绿并显示 OK）
 static void buzz_target() {
-  beep(80);
-  delay(55);
-  beep(190);
   uint32_t now = millis();
-  buzz_next_ms = now + 300;
-  buzz_hold_ms = now + 300;
-  buzz_active = false;
+  uint32_t dur = LEVEL_BEEP_HOLD ? 4000 : LEVEL_BEEP_MS;
+  buzzer_set(true);
+  buzz_active = true;
+  buzz_off_ms = now + dur;
+  buzz_next_ms = now + dur + 180;
+  buzz_hold_ms = now + dur + 180;
+}
+
+static void buzz_stop() {
+  if (buzz_active) {
+    buzzer_set(false);
+    buzz_active = false;
+  }
 }
 
 // ===== 屏幕居中文字辅助 =====
@@ -361,13 +382,21 @@ static void reset_filters() {
   kf_az.primed = false;
   in_level = false;
   shown_val_10 = 0.0f;
+  bubble_px_f = 0.0f;
+  bubble_primed = false;
 }
 
 static void load_offsets() {
   prefs.begin("level", true);
-  bias_x = prefs.getFloat("bx", 0.0f);
-  bias_y = prefs.getFloat("by", 0.0f);
-  bias_z = prefs.getFloat("bz", 0.0f);
+  bias_x  = prefs.getFloat("bx", 0.0f);
+  bias_y  = prefs.getFloat("by", 0.0f);
+  bias_z  = prefs.getFloat("bz", 0.0f);
+  scale_x = prefs.getFloat("sx", 1.0f);
+  scale_y = prefs.getFloat("sy", 1.0f);
+  scale_z = prefs.getFloat("sz", 1.0f);
+  if (scale_x < 0.7f || scale_x > 1.35f) scale_x = 1.0f;
+  if (scale_y < 0.7f || scale_y > 1.35f) scale_y = 1.0f;
+  if (scale_z < 0.7f || scale_z > 1.35f) scale_z = 1.0f;
   if (prefs.isKey("vc")) {
     cal_vx = prefs.getFloat("vx", 0.0f);
     cal_vy = prefs.getFloat("vy", 0.0f);
@@ -390,11 +419,20 @@ static void save_offsets() {
   prefs.putFloat("bx", bias_x);
   prefs.putFloat("by", bias_y);
   prefs.putFloat("bz", bias_z);
+  prefs.putFloat("sx", scale_x);
+  prefs.putFloat("sy", scale_y);
+  prefs.putFloat("sz", scale_z);
   prefs.putFloat("vx", cal_vx);
   prefs.putFloat("vy", cal_vy);
   prefs.putFloat("vz", cal_vz);
   prefs.putFloat("vc", cal_c);
   prefs.end();
+}
+
+static inline void apply_bias_scale(float &ax, float &ay, float &az) {
+  ax = (ax - bias_x) / scale_x;
+  ay = (ay - bias_y) / scale_y;
+  az = (az - bias_z) / scale_z;
 }
 
 // 采集多次未扣零偏的原始加速度均值
@@ -473,7 +511,9 @@ static bool calibrate_now() {
     delay(800);
     return false;
   }
-  if (!compute_level_rotation(rx - bias_x, ry - bias_y, rz - bias_z)) {
+  float cx = rx, cy = ry, cz = rz;
+  apply_bias_scale(cx, cy, cz);
+  if (!compute_level_rotation(cx, cy, cz)) {
     return false;
   }
   save_offsets();
@@ -487,6 +527,214 @@ static bool calibrate_now() {
   show_status_screen("ZERO SET", COL_MARK);
   delay(350);
   return true;
+}
+
+// ===== 六面标定实现 =====
+// 检测当前主导面：0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z，无效返回 -1
+static int8_t detect_dominant_face(float ax, float ay, float az) {
+  float absx = fabsf(ax), absy = fabsf(ay), absz = fabsf(az);
+  if (absx >= absy && absx >= absz) {
+    float other = sqrtf(ay * ay + az * az);
+    if (absx > 0.55f && other < 0.40f) return (ax >= 0.0f) ? 0 : 1;
+  } else if (absy >= absx && absy >= absz) {
+    float other = sqrtf(ax * ax + az * az);
+    if (absy > 0.55f && other < 0.40f) return (ay >= 0.0f) ? 2 : 3;
+  } else {
+    float other = sqrtf(ax * ax + ay * ay);
+    if (absz > 0.55f && other < 0.40f) return (az >= 0.0f) ? 4 : 5;
+  }
+  return -1;
+}
+
+static uint8_t count_six_done() {
+  uint8_t n = 0;
+  for (int i = 0; i < 6; i++) {
+    if (six_mask & (1 << i)) n++;
+  }
+  return n;
+}
+
+static void start_six_face_cal() {
+  buzz_stop();
+  six_cal_active = true;
+  six_mask = 0;
+  six_hold_face = -1;
+  six_hold_start_ms = 0;
+  beep(50);
+  Serial.println("\n=== 进入六面标定模式（任意顺序摆放 6 个面）===");
+  Serial.println("依次摆稳：正面朝上(+Z)、正面朝下(-Z)、前窄边(+X)、后窄边(-X)、左端立起(+Y)、右端立起(-Y)");
+  Serial.println("每面放稳约 1.2 秒自动采集并提示「滴」；也可发 s 手动立即采集，发 q 退出。");
+}
+
+static void abort_six_face_cal() {
+  six_cal_active = false;
+  six_hold_face = -1;
+  Serial.println("已退出六面标定模式");
+  show_status_screen("CAL EXIT", COL_WARN);
+  delay(400);
+}
+
+static bool capture_six_face(int8_t face) {
+  if (face < 0 || face >= 6) return false;
+  char line2[20];
+  snprintf(line2, sizeof(line2), "SAMPLING %s", SIX_FACE_NAMES[face]);
+  show_status_screen("6-FACE CAL", COL_TEXT, line2, COL_WARN);
+
+  float rx, ry, rz;
+  if (!sample_raw_avg(rx, ry, rz, 60)) {
+    Serial.printf("面 %s 采集失败\n", SIX_FACE_NAMES[face]);
+    return false;
+  }
+  six_face_val[face][0] = rx;
+  six_face_val[face][1] = ry;
+  six_face_val[face][2] = rz;
+  six_mask |= (1 << face);
+  uint8_t done = count_six_done();
+
+  beep(65);
+  Serial.printf("已采集 %u/6 面 [%s]  raw=(%+.4f, %+.4f, %+.4f)  |a|=%.4f\n",
+                done, SIX_FACE_NAMES[face], rx, ry, rz,
+                sqrtf(rx * rx + ry * ry + rz * rz));
+
+  if (done == 6) {
+    float nbx = 0.5f * (six_face_val[0][0] + six_face_val[1][0]);
+    float nsx = 0.5f * (six_face_val[0][0] - six_face_val[1][0]);
+    float nby = 0.5f * (six_face_val[2][1] + six_face_val[3][1]);
+    float nsy = 0.5f * (six_face_val[2][1] - six_face_val[3][1]);
+    float nbz = 0.5f * (six_face_val[4][2] + six_face_val[5][2]);
+    float nsz = 0.5f * (six_face_val[4][2] - six_face_val[5][2]);
+
+    if (nsx < 0.75f || nsx > 1.30f || nsy < 0.75f || nsy > 1.30f || nsz < 0.75f || nsz > 1.30f) {
+      Serial.printf("六面标定校验异常：scale=(%.3f, %.3f, %.3f)，请重新标定\n", nsx, nsy, nsz);
+      show_status_screen("CAL ERROR", COL_ERR, "RETRY 6-FACE", COL_TEXT);
+      delay(1200);
+      six_cal_active = false;
+      return false;
+    }
+
+    bias_x = nbx;  bias_y = nby;  bias_z = nbz;
+    scale_x = nsx; scale_y = nsy; scale_z = nsz;
+
+    // 用正面朝上 (+Z) 扣除零偏与比例后，自动完成无死锁 3D 水平归零
+    float zx = six_face_val[4][0], zy = six_face_val[4][1], zz = six_face_val[4][2];
+    apply_bias_scale(zx, zy, zz);
+    compute_level_rotation(zx, zy, zz);
+
+    save_offsets();
+    reset_filters();
+    six_cal_active = false;
+
+    beep(50); delay(60); beep(50); delay(60); beep(160);
+    Serial.println("=== 六面标定全部完成并已写入 Flash！===");
+    Serial.printf("  bias  = (%+.4f, %+.4f, %+.4f) g\n", bias_x, bias_y, bias_z);
+    Serial.printf("  scale = (%.4f, %.4f, %.4f)\n", scale_x, scale_y, scale_z);
+    Serial.printf("  姿态补偿 = %.3f deg\n", cal_deg);
+    show_status_screen("6-FACE OK", COL_MARK, "SAVED!", COL_TEXT);
+    delay(900);
+  }
+  return true;
+}
+
+static void draw_six_face_ui(int8_t cur_face, float hold_progress) {
+  canvas->fillScreen(COL_BG);
+  uint8_t done = count_six_done();
+  canvas->drawCircle(CX, CY, 114, COL_RING);
+  canvas->drawCircle(CX, CY, 112, (done == 6) ? COL_MARK : COL_RING);
+
+  draw_centered_text(canvas, "6-FACE CAL", 36, 2, COL_TEXT);
+
+  char prog[16];
+  snprintf(prog, sizeof(prog), "%u / 6", done);
+  draw_centered_text(canvas, prog, 64, 4, COL_MARK);
+
+  // 当前状态提示
+  char hint[24];
+  if (cur_face < 0) {
+    snprintf(hint, sizeof(hint), "PLACE ON A FACE");
+    draw_centered_text(canvas, hint, 108, 1, COL_WARN);
+  } else if (six_mask & (1 << cur_face)) {
+    snprintf(hint, sizeof(hint), "%s DONE - TURN", SIX_FACE_NAMES[cur_face]);
+    draw_centered_text(canvas, hint, 108, 1, COL_MARK);
+  } else {
+    snprintf(hint, sizeof(hint), "HOLD %s STILL...", SIX_FACE_NAMES[cur_face]);
+    draw_centered_text(canvas, hint, 108, 1, COL_WARN);
+  }
+
+  // 静止采集进度条
+  const int bw = 136, bh = 12;
+  const int bx = CX - bw / 2, by = 124;
+  canvas->drawRoundRect(bx, by, bw, bh, 6, COL_RING);
+  int fw = (int)lroundf((bw - 4) * hold_progress);
+  if (fw > 0) {
+    canvas->fillRoundRect(bx + 2, by + 2, fw, bh - 4, 4, COL_MARK);
+  }
+
+  // 6 面状态芯片标签：两行三列 (+X -X +Y / -Y +Z -Z)
+  for (int i = 0; i < 6; i++) {
+    int col_idx = i % 3;
+    int row_idx = i / 3;
+    int rx = 50 + col_idx * 48;
+    int ry = 148 + row_idx * 24;
+    bool is_done = (six_mask & (1 << i)) != 0;
+    bool is_cur = (i == cur_face) && !is_done;
+    uint16_t fill = is_done ? COL_MARK : (is_cur ? COL_WARN : COL_TRACK);
+    uint16_t txt  = (is_done || is_cur) ? COL_NUM : COL_TEXT;
+    canvas->fillRoundRect(rx, ry, 42, 18, 5, fill);
+    canvas->setTextSize(1);
+    canvas->setTextColor(txt);
+    canvas->setCursor(rx + 15, ry + 5);
+    canvas->print(SIX_FACE_NAMES[i]);
+  }
+
+  canvas->flush();
+}
+
+static void step_six_face_cal(float ax, float ay, float az, bool force_sample) {
+  int8_t face = detect_dominant_face(ax, ay, az);
+  if (force_sample) {
+    if (face >= 0) {
+      capture_six_face(face);
+      six_hold_face = -1;
+    } else {
+      Serial.println("当前姿态未贴平任一面，请放平到 6 个面之一再按 s");
+    }
+    return;
+  }
+
+  float progress = 0.0f;
+  uint32_t now = millis();
+  if (face >= 0 && !(six_mask & (1 << face))) {
+    if (face != six_hold_face) {
+      six_hold_face = face;
+      six_hold_start_ms = now;
+      six_hold_ref[0] = ax;
+      six_hold_ref[1] = ay;
+      six_hold_ref[2] = az;
+    } else {
+      float dx = fabsf(ax - six_hold_ref[0]);
+      float dy = fabsf(ay - six_hold_ref[1]);
+      float dz = fabsf(az - six_hold_ref[2]);
+      if (dx > 0.03f || dy > 0.03f || dz > 0.03f) {
+        // 仍在晃动，重置稳定计时
+        six_hold_start_ms = now;
+        six_hold_ref[0] = ax;
+        six_hold_ref[1] = ay;
+        six_hold_ref[2] = az;
+      } else {
+        uint32_t held = now - six_hold_start_ms;
+        progress = (float)held / (float)SIX_HOLD_MS;
+        if (progress >= 1.0f) {
+          capture_six_face(face);
+          six_hold_face = -1;
+          return;
+        }
+      }
+    }
+  } else {
+    six_hold_face = -1;
+  }
+
+  draw_six_face_ui(face, progress);
 }
 
 // 三姿硬件零偏校准：
@@ -541,12 +789,15 @@ static void capture_bias_pose(uint8_t pose) {
 
 static void clear_calibration() {
   bias_x = bias_y = bias_z = 0.0f;
+  scale_x = scale_y = scale_z = 1.0f;
   cal_pose_mask = 0;
+  six_cal_active = false;
+  six_mask = 0;
   set_cal_identity();
   save_offsets();
   reset_filters();
   beep(60);
-  Serial.println("已清除硬件零偏与姿态校准数据，恢复默认 0 偏移");
+  Serial.println("已清除六面/零偏与姿态校准数据，恢复默认 0 偏移");
 }
 
 // ===== 自适应 1D 卡尔曼更新 =====
@@ -603,11 +854,11 @@ static void init_dial_geometry() {
   }
 }
 
-static void draw_static_rings() {
+static void draw_static_rings(bool leveled) {
   canvas->fillScreen(COL_BG);
   for (int i = 0; i < 60; i++) {
     const TickLine &t = tick_cache[i];
-    uint16_t col = (t.kind == 2) ? COL_MARK : COL_RING;
+    uint16_t col = (leveled || t.kind == 2) ? COL_MARK : COL_RING;
     canvas->drawLine(t.x0, t.y0, t.x1, t.y1, col);
     if (t.kind == 2) {
       // 90° 主刻度加粗（水平线纵扩、竖直线横扩，防止偏心）
@@ -620,7 +871,10 @@ static void draw_static_rings() {
       }
     }
   }
-  canvas->drawCircle(CX, CY, 100, COL_RING);
+  canvas->drawCircle(CX, CY, 100, leveled ? COL_MARK : COL_RING);
+  if (leveled) {
+    canvas->drawCircle(CX, CY, 99, COL_MARK);
+  }
 
   // 0° / 90° 四角绿色标记
   for (int a = 0; a < 4; a++) {
@@ -680,16 +934,16 @@ static float quantize_tenth_hysteresis(float deg) {
   return shown_val_10 * 0.1f;
 }
 
-static void draw_frame(float display_deg, float bubble_err, int target_deg, bool leveled) {
-  draw_static_rings();
+static void draw_frame(float display_deg, float vial_deg, float target_err, int target_deg, bool leveled) {
+  draw_static_rings(leveled);
 
   // 中央表盘：到位变绿，未到位为浅色
   uint16_t face = leveled ? COL_FACE_OK : COL_FACE_TILT;
   canvas->fillCircle(CX, CY, RING_R, face);
-  canvas->drawCircle(CX, CY, RING_R, COL_RING);
-  canvas->drawCircle(CX, CY, RING_R - 2, COL_RING);
+  canvas->drawCircle(CX, CY, RING_R, leveled ? COL_NUM : COL_RING);
+  canvas->drawCircle(CX, CY, RING_R - 2, leveled ? COL_NUM : COL_RING);
 
-  // 顶部模式标签（如 LEVEL / 45 DEG / PLUMB）
+  // 模式标签文案
   const char *mode_lbl = "LEVEL";
 #if LEVEL_MODE_AXIS
   if (target_deg == 90)      mode_lbl = "PLUMB 90";
@@ -698,10 +952,20 @@ static void draw_frame(float display_deg, float bubble_err, int target_deg, bool
 #else
   mode_lbl = "2D LEVEL";
 #endif
-  draw_centered_text(canvas, mode_lbl, CY - 58, 1, leveled ? COL_SUB_OK : COL_SUB_TILT);
+
+  // 顶部区域：到位时显示醒目的美沃奇风格黑底亮绿「OK」胶囊徽章；未到位时显示目标角标签
+  if (leveled) {
+    const int pw = 54, ph = 24;
+    const int px_pill = CX - pw / 2;
+    const int py_pill = 50;
+    canvas->fillRoundRect(px_pill, py_pill, pw, ph, ph / 2, COL_NUM);
+    draw_centered_text(canvas, "OK", py_pill + 5, 2, COL_MARK);
+  } else {
+    draw_centered_text(canvas, mode_lbl, 58, 1, COL_SUB_TILT);
+  }
 
   // 决定是否显示小数位（0.1° 精度）
-  float abs_err = fabsf(bubble_err);
+  float abs_err = fabsf(target_err);
   bool show_decimal = false;
 #if DECIMAL_MODE == 2
   show_decimal = true;
@@ -711,23 +975,23 @@ static void draw_frame(float display_deg, float bubble_err, int target_deg, bool
 
   char num[12];
   uint8_t text_size = 6;
-  int num_y = CY - 34;
+  int num_y = 80;
 
   if (show_decimal) {
     float q = quantize_tenth_hysteresis(display_deg);
     snprintf(num, sizeof(num), "%.1f", q);
     if (q >= 10.0f) {
       text_size = 4;  // 如 "89.9" / "45.0"
-      num_y = CY - 26;
+      num_y = 88;
     } else {
-      text_size = 5;  // 如 "0.3" / "9.8"
-      num_y = CY - 30;
+      text_size = 5;  // 如 "0.0" / "9.8"
+      num_y = 84;
     }
   } else {
     int deg_i = (int)lroundf(display_deg);
     snprintf(num, sizeof(num), "%d", deg_i);
     text_size = (deg_i >= 10) ? 5 : 6;
-    num_y = (text_size == 6) ? (CY - 34) : (CY - 30);
+    num_y = (text_size == 6) ? 80 : 84;
     shown_val_10 = roundf(display_deg * 10.0f);
   }
 
@@ -748,31 +1012,56 @@ static void draw_frame(float display_deg, float bubble_err, int target_deg, bool
   canvas->drawCircle(deg_cx, deg_cy, deg_r, COL_NUM);
   canvas->drawCircle(deg_cx, deg_cy, deg_r - 1, COL_NUM);
 
-  // 横向气泡管（位于表盘下半区）
-  const int track_w = 114;
-  const int track_h = 28;
+  // 真实物理横向水准气泡管（始终按实际重力连续滑动，绝不在 25°/38° 瞬移或反向）
+  const int track_w = 112;
+  const int track_h = 26;
   const int tx = CX - track_w / 2;
-  const int ty = CY + 22;
+  const int ty = 138;
   const int mid_y = ty + track_h / 2;
   canvas->fillRoundRect(tx, ty, track_w, track_h, track_h / 2, COL_TRACK);
+
+  // 非线性平滑弧形水准管映射（tanh 曲线）：
+  //   0° ~ ±1.0°：气泡完整落在两条对准刻线内（与 OK 判定精确一致）
+  //   ±1° ~ ±15°：柔顺滑向较高一端，不会在 7° 突然撞墙卡死
+  //   ±15° ~ ±90°：自然贴靠在较高一端，永不跳变、永不反向
+  const float max_offset = (track_w / 2.0f) - (float)BUBBLE_R - 3.0f;
+  const float scale_deg = max_offset / DEG_TO_PX;
+  float signed_vial = INVERT_BUBBLE ? -vial_deg : vial_deg;
+  float target_bx = max_offset * tanhf(signed_vial / scale_deg);
+  if (!bubble_primed) {
+    bubble_px_f = target_bx;
+    bubble_primed = true;
+  } else {
+    // 液体粘滞阻尼插值，60fps 下丝滑跟手不生硬
+    bubble_px_f += (target_bx - bubble_px_f) * 0.30f;
+  }
+  int px = CX + (int)lroundf(bubble_px_f);
+
+  // 先画气泡（在玻璃管内部）
+  bool bubble_centered = (fabsf(vial_deg) < LEVEL_ENTER_DEG);
+  uint16_t bub_col = (leveled && target_deg == 0) ? COL_MARK : (bubble_centered ? COL_MARK : COL_BUBBLE);
+  canvas->fillCircle(px, mid_y, BUBBLE_R, bub_col);
+  canvas->drawCircle(px, mid_y, BUBBLE_R, COL_TRACK_ED);
+  // 气泡顶部液面高光
+  canvas->fillCircle(px - 3, mid_y - 3, 2, (bub_col == COL_MARK) ? 0xB7F6 : 0xDEFB);
+
+  // 再画玻璃管外壁与对准刻线（盖在气泡上层，像真实水准泡管一样清晰对齐！）
+  int ok_half_px = (int)lroundf(max_offset * tanhf(LEVEL_ENTER_DEG / scale_deg));
+  int mark_off = BUBBLE_R + ok_half_px;
+  if (mark_off > track_w / 2 - 4) mark_off = track_w / 2 - 4;
+  canvas->drawFastVLine(CX - mark_off, ty + 2, track_h - 4, COL_NUM);
+  canvas->drawFastVLine(CX - mark_off - 1, ty + 2, track_h - 4, COL_TRACK_ED);
+  canvas->drawFastVLine(CX + mark_off, ty + 2, track_h - 4, COL_NUM);
+  canvas->drawFastVLine(CX + mark_off + 1, ty + 2, track_h - 4, COL_TRACK_ED);
+  // 中央细基准线（上下各留 5px 刻痕，既精准又不糊住气泡）
+  canvas->drawFastVLine(CX, ty + 2, 5, COL_MARK);
+  canvas->drawFastVLine(CX, ty + track_h - 7, 5, COL_MARK);
   canvas->drawRoundRect(tx, ty, track_w, track_h, track_h / 2, COL_TRACK_ED);
 
-  // 中央两条精准对准线 + 中心绿线
-  canvas->drawFastVLine(CX, ty + 3, track_h - 6, COL_MARK);
-  canvas->drawFastVLine(CX - BUBBLE_R - 2, ty + 5, track_h - 10, COL_TRACK_ED);
-  canvas->drawFastVLine(CX + BUBBLE_R + 2, ty + 5, track_h - 10, COL_TRACK_ED);
-
-  // 气泡按 config.h 中的 DEG_TO_PX 与 BUBBLE_R 移动
-  float max_offset = (track_w / 2.0f) - (float)BUBBLE_R - 4.0f;
-  float bx = bubble_err * DEG_TO_PX;
-  if (bx > max_offset) bx = max_offset;
-  if (bx < -max_offset) bx = -max_offset;
-  int px = CX + (int)lroundf(bx);
-  canvas->fillCircle(px, mid_y, BUBBLE_R, leveled ? COL_MARK : COL_BUBBLE);
-  canvas->drawCircle(px, mid_y, BUBBLE_R, COL_TRACK_ED);
-
-  // 气泡高光小点，更有水准泡质感
-  canvas->fillCircle(px - 3, mid_y - 3, 2, leveled ? 0xB7F6 : 0xDEFB);
+  // 到位时在气泡管下方补显示当前锁定的目标角（LEVEL 0 / MITER 45 / PLUMB 90）
+  if (leveled) {
+    draw_centered_text(canvas, mode_lbl, 173, 1, COL_SUB_OK);
+  }
 
   canvas->flush();
 }
@@ -781,6 +1070,7 @@ static void print_help() {
   Serial.println("\n=== RedStick 电子水平仪（串口指令） ===");
   Serial.printf("传感器：%s (0x%02X)\n", imu_name(), imu_addr);
   Serial.printf("硬件零偏：bias=(%+.4f, %+.4f, %+.4f) g\n", bias_x, bias_y, bias_z);
+  Serial.printf("轴比例  ：scale=(%.4f, %.4f, %.4f)\n", scale_x, scale_y, scale_z);
   Serial.printf("姿态补偿：%.3f deg  v=(%.4f,%.4f,%.4f)  c=%.5f\n",
                 cal_deg, cal_vx, cal_vy, cal_vz, cal_c);
   Serial.printf("模式：%s  目标角：0%s%s  到位阈值：±%.1f°\n",
@@ -788,7 +1078,8 @@ static void print_help() {
                 (LEVEL_MODE_AXIS && ENABLE_45_MODE) ? "/45" : "",
                 (LEVEL_MODE_AXIS && ENABLE_90_MODE) ? "/90" : "",
                 LEVEL_ENTER_DEG);
-  Serial.println("指令：c = 快速水平归零 | 1/2/3 = 三姿硬件零偏校准 | r = 清除全部校准 | d = 开关实时数据 | h = 帮助\n");
+  Serial.println("指令：6 = 六面全标定（静止自动采面，s 手动采面，q 退出）");
+  Serial.println("      c = 快速水平归零 | 1/2/3 = 三姿零偏 | r = 清除校准 | d = 实时数据 | h = 帮助\n");
 }
 
 static bool try_reconnect_imu() {
@@ -889,15 +1180,26 @@ void setup() {
 
 void loop() {
   // 1. 串口指令处理
+  bool six_force_sample = false;
   while (Serial.available()) {
     char ch = (char)Serial.read();
-    if (ch == 'c' || ch == 'C') {
+    if (ch == '6') {
+      start_six_face_cal();
+    } else if ((ch == 's' || ch == 'S') && six_cal_active) {
+      six_force_sample = true;
+    } else if ((ch == 'q' || ch == 'Q') && six_cal_active) {
+      abort_six_face_cal();
+    } else if (ch == 'c' || ch == 'C') {
+      six_cal_active = false;
       calibrate_now();
     } else if (ch == '1') {
+      six_cal_active = false;
       capture_bias_pose(1);
     } else if (ch == '2') {
+      six_cal_active = false;
       capture_bias_pose(2);
     } else if (ch == '3') {
+      six_cal_active = false;
       capture_bias_pose(3);
     } else if (ch == 'r' || ch == 'R') {
       clear_calibration();
@@ -909,13 +1211,53 @@ void loop() {
     }
   }
 
-  // 2. 可选物理校准口（GPIO7 对地触发）
+  // 2. 物理校准按键（GPIO7 接自复位轻触开关到 GND，内部已上拉）：
+  //    - 正常模式：短按 = 快速水平归零；长按 2 秒（带屏幕进度条）= 进入六面标定
+  //    - 六面标定模式：短按 = 手动立即采集当前面；长按 2 秒 = 退出六面标定
   bool btn_down = digitalRead(BTN_CAL) == LOW;
   if (btn_down && !btn_was_down) {
     delay(30);
-    if (digitalRead(BTN_CAL) == LOW) calibrate_now();
+    if (digitalRead(BTN_CAL) == LOW) {
+      uint32_t t0 = millis();
+      bool long_triggered = false;
+      while (digitalRead(BTN_CAL) == LOW) {
+        uint32_t held = millis() - t0;
+        if (held >= 2000) {
+          long_triggered = true;
+          break;
+        }
+        if (held >= 250) {
+          // 按住超过 250ms 后实时渲染 2 秒长按进度条，手感清晰不盲等
+          canvas->fillScreen(COL_BG);
+          canvas->drawCircle(CX, CY, 114, COL_RING);
+          draw_centered_text(canvas, six_cal_active ? "EXIT CAL" : "6-FACE CAL", 76, 2, COL_TEXT);
+          draw_centered_text(canvas, "HOLD 2S...", 104, 1, COL_WARN);
+          const int bw = 136, bh = 14;
+          const int bx = CX - bw / 2, by = 128;
+          canvas->drawRoundRect(bx, by, bw, bh, 7, COL_RING);
+          int fw = (int)lroundf((bw - 4) * ((float)held / 2000.0f));
+          if (fw > 0) canvas->fillRoundRect(bx + 2, by + 2, fw, bh - 4, 5, COL_MARK);
+          canvas->flush();
+        }
+        delay(20);
+      }
+      if (long_triggered) {
+        if (six_cal_active) {
+          abort_six_face_cal();
+        } else {
+          start_six_face_cal();
+        }
+        // 等待松手，防止松手瞬间误触发
+        while (digitalRead(BTN_CAL) == LOW) delay(20);
+        delay(40);
+      } else if (six_cal_active) {
+        six_force_sample = true;
+      } else {
+        calibrate_now();
+      }
+    }
   }
-  btn_was_down = btn_down;
+  btn_was_down = (digitalRead(BTN_CAL) == LOW);
 
   // 3. 读取加速度与掉线自动重连
   float ax, ay, az;
@@ -940,11 +1282,17 @@ void loop() {
   }
   imu_fail_cnt = 0;
 
-  // 4. 扣除硬件三轴零偏，再施加 3D 最短弧校准旋转
+  // 若处于六面标定模式，执行自动/手动采面逻辑
+  if (six_cal_active) {
+    buzzer_tick();
+    step_six_face_cal(ax, ay, az, six_force_sample);
+    delay(16);
+    return;
+  }
+
+  // 4. 扣除硬件三轴零偏与轴比例误差，再施加 3D 最短弧校准旋转
   float raw_ax = ax, raw_ay = ay, raw_az = az;
-  ax -= bias_x;
-  ay -= bias_y;
-  az -= bias_z;
+  apply_bias_scale(ax, ay, az);
   apply_cal_rotation(ax, ay, az);
 
   // 5. 自适应卡尔曼滤波（静止收紧不抖，快转放宽跟手，剧烈冲击降权）
@@ -972,7 +1320,8 @@ void loop() {
 
   // 6. 精确重力向量倾角计算
   float display_deg = 0.0f;
-  float bubble_err = 0.0f;
+  float vial_deg = 0.0f;      // 真实物理水平管倾角（连续单调 -90° ~ +90°，绝不随目标角跳变）
+  float target_err = 0.0f;    // 相对当前目标角（0° / 45° / 90°）的偏差（用于 OK 与蜂鸣）
   int target_deg = 0;
 
 #if LEVEL_MODE_AXIS
@@ -982,37 +1331,38 @@ void loop() {
   target_deg = select_target_angle(abs_deg);
   active_target = target_deg;
   display_deg = abs_deg;
+  vial_deg = axis_deg;
 
   if (target_deg == 0) {
-    bubble_err = axis_deg;
+    target_err = axis_deg;
   } else if (target_deg == 45) {
-    bubble_err = (axis_deg >= 0.0f) ? (axis_deg - 45.0f) : (axis_deg + 45.0f);
+    target_err = (axis_deg >= 0.0f) ? (axis_deg - 45.0f) : (axis_deg + 45.0f);
   } else {
-    // 90° 铅垂模式：偏差幅值为精确 3D 铅垂误差，符号随靠墙/正立主倾倒方向平滑过零
-    float err_mag = 90.0f - abs_deg;
-    float ortho = (fabsf(fx) >= fabsf(fz)) ? fx : fz;
-    float sign = (ortho * (fy >= 0.0f ? 1.0f : -1.0f) >= 0.0f) ? 1.0f : -1.0f;
-    bubble_err = err_mag * sign;
+    target_err = 90.0f - abs_deg;
   }
 #else
   // 二维平放模式：真实平面法向量倾角（0° ~ 90°），无大角度畸变
   display_deg = atan2f(sqrtf(fx * fx + fy * fy), fabsf(fz)) * RAD_TO_DEG;
-  float roll_deg = atan2f(fy, sqrtf(fx * fx + fz * fz)) * RAD_TO_DEG;
-  bubble_err = roll_deg;
+  vial_deg = atan2f(fy, sqrtf(fx * fx + fz * fz)) * RAD_TO_DEG;
+  target_err = display_deg;
   target_deg = 0;
   active_target = 0;
 #endif
 
-  float abs_err = LEVEL_MODE_AXIS ? fabsf(bubble_err) : display_deg;
+  float abs_err = fabsf(target_err);
   bool now_level = in_level ? (abs_err < LEVEL_LEAVE_DEG) : (abs_err < LEVEL_ENTER_DEG);
 
-  // 7. 蜂鸣状态机
+  // 7. 美沃奇式蜂鸣状态机（三档渐进加速 + 非阻塞到位长鸣，与 OK 绿屏瞬时同步）
   buzzer_tick();
   if (now_level && !in_level) {
     buzz_target();
+  } else if (!now_level && in_level) {
+    if (LEVEL_BEEP_HOLD) buzz_stop();  // 离开水平立刻停掉持续长鸣
   } else if (!now_level) {
-    if (abs_err < BEEP_NEAR2_DEG) {
+    if (abs_err < BEEP_NEAR3_DEG) {
       buzz_click(BEEP_CLICK_MS, BEEP_GAP_FAST);
+    } else if (abs_err < BEEP_NEAR2_DEG) {
+      buzz_click(BEEP_CLICK_MS, BEEP_GAP_MID);
     } else if (abs_err < BEEP_NEAR1_DEG) {
       buzz_click(BEEP_CLICK_MS, BEEP_GAP_SLOW);
     }
@@ -1020,7 +1370,7 @@ void loop() {
   in_level = now_level;
 
   // 8. 刷新圆屏画面
-  draw_frame(display_deg, bubble_err, target_deg, in_level);
+  draw_frame(display_deg, vial_deg, target_err, target_deg, in_level);
 
   // 9. 可选串口实时输出（输入 d 开启）
   if (serial_stream) {
@@ -1028,7 +1378,7 @@ void loop() {
     if ((int32_t)(now - last_stream_ms) >= 150) {
       last_stream_ms = now;
       Serial.printf("deg=%.2f  target=%d  err=%+.2f  level=%d  raw=(%+.3f,%+.3f,%+.3f)  g=(%+.3f,%+.3f,%+.3f)\n",
-                    display_deg, target_deg, bubble_err, in_level ? 1 : 0,
+                    display_deg, target_deg, target_err, in_level ? 1 : 0,
                     raw_ax, raw_ay, raw_az, fx, fy, fz);
     }
   }
