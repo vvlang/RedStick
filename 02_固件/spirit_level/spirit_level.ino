@@ -78,6 +78,12 @@ static float bubble_px_f = 0.0f;    // 气泡液体阻尼平滑位置（像素�
 static bool bubble_primed = false;
 static bool invert_bubble = (INVERT_BUBBLE != 0);  // 可通过串口 i 一键反转并永久存入 Flash
 
+// ===== 电池电量检测状态（GPIO3 / ADC1_CH3） =====
+static float bat_v = 0.0f;
+static int bat_pct = -1;            // -1 = 未检测到分压电压
+static bool bat_usb = false;
+static uint32_t bat_last_ms = 0;
+
 // ===== 预计算静态刻度表（避免每帧重复算 60 次三角函数） =====
 struct TickLine {
   int16_t x0, y0, x1, y1;
@@ -103,6 +109,118 @@ static const uint16_t COL_BUBBLE    = 0xFFFF;
 static const uint16_t COL_TEXT      = 0xEF7D;
 static const uint16_t COL_WARN      = 0xFDA0;
 static const uint16_t COL_ERR       = 0xF800;
+static const uint16_t COL_BAT_OK    = 0x0520;  // 浅底清晰深绿（电量充足）
+static const uint16_t COL_BAT_MID   = 0xEA20;  // 橙黄（中低电量）
+static const uint16_t COL_BAT_USB   = 0x04DF;  // 蓝（USB 供电）
+
+// ===== 电池电压采样与锂电曲线换算 =====
+static int lipo_voltage_to_pct(float v) {
+  // 403040 单节锂电池在约 80mA 负载下的分段放电曲线
+  static const float vt[] = {3.35f, 3.55f, 3.68f, 3.77f, 3.85f, 3.97f, 4.08f, 4.18f};
+  static const int   pt[] = {0,     10,    20,    35,    55,    75,    90,    100};
+  const int n = sizeof(pt) / sizeof(pt[0]);
+  if (v <= vt[0]) return 0;
+  if (v >= vt[n - 1]) return 100;
+  for (int i = 0; i < n - 1; i++) {
+    if (v <= vt[i + 1]) {
+      float t = (v - vt[i]) / (vt[i + 1] - vt[i]);
+      return pt[i] + (int)lroundf(t * (pt[i + 1] - pt[i]));
+    }
+  }
+  return 100;
+}
+
+static void battery_sample_now() {
+#if BAT_ADC_PIN >= 0
+  // 连续采 8 次，去掉最大最小取均值，抗电源纹波
+  uint32_t sum = 0;
+  uint32_t vmin = 0xFFFFFFFFUL, vmax = 0;
+  for (int i = 0; i < 8; i++) {
+    uint32_t mv = analogReadMilliVolts(BAT_ADC_PIN);
+    sum += mv;
+    if (mv < vmin) vmin = mv;
+    if (mv > vmax) vmax = mv;
+    delayMicroseconds(200);
+  }
+  float mv_avg = (float)(sum - vmin - vmax) / 6.0f;
+  float v_now = (mv_avg * 0.001f) * BAT_DIV_RATIO;
+
+  if (v_now < 2.2f) {
+    // 电压过低视为未焊分压电阻，自动隐藏电量图标
+    bat_v = v_now;
+    bat_pct = -1;
+    bat_usb = false;
+    return;
+  }
+
+  if (bat_pct < 0 || fabsf(v_now - bat_v) > 0.35f) {
+    bat_v = v_now;  // 首次或插拔 USB 突变时立即跟随
+  } else {
+    bat_v = 0.85f * bat_v + 0.15f * v_now;
+  }
+  bat_usb = (bat_v >= BAT_USB_THRESH_V);
+  bat_pct = bat_usb ? 100 : lipo_voltage_to_pct(bat_v);
+#endif
+}
+
+static void battery_tick() {
+#if BAT_ADC_PIN >= 0
+  uint32_t now = millis();
+  if ((int32_t)(now - bat_last_ms) >= 1000) {
+    bat_last_ms = now;
+    battery_sample_now();
+  }
+#endif
+}
+
+// 在表盘底部居中绘制简洁电池图标 + 百分比（或 USB）
+static void draw_battery_widget(int y) {
+#if BAT_ADC_PIN >= 0
+  if (bat_pct < 0) return;
+
+  char txt[8];
+  uint16_t col = COL_BAT_OK;
+  bool blink_hide = false;
+  if (bat_usb) {
+    snprintf(txt, sizeof(txt), "USB");
+    col = COL_BAT_USB;
+  } else {
+    snprintf(txt, sizeof(txt), "%d%%", bat_pct);
+    if (bat_pct <= BAT_LOW_PCT) {
+      col = COL_ERR;
+      blink_hide = ((millis() / 600) % 2) == 1;
+    } else if (bat_pct <= 30) {
+      col = COL_BAT_MID;
+    }
+  }
+
+  const int bw = 20, bh = 10;
+  int txt_w = (int)strlen(txt) * 6;
+  int total_w = bw + 2 + 4 + txt_w;
+  int x0 = CX - total_w / 2;
+
+  // 电池外框 + 正极凸头
+  canvas->drawRoundRect(x0, y, bw, bh, 2, col);
+  canvas->fillRect(x0 + bw, y + 3, 2, 4, col);
+
+  // 电量格填充
+  if (!blink_hide) {
+    int inner_max = bw - 4;
+    int fill_w = (inner_max * bat_pct + 50) / 100;
+    if (fill_w < 1 && bat_pct > 0) fill_w = 1;
+    if (fill_w > inner_max) fill_w = inner_max;
+    if (fill_w > 0) {
+      canvas->fillRect(x0 + 2, y + 2, fill_w, bh - 4, col);
+    }
+  }
+
+  // 右侧百分比文字
+  canvas->setTextSize(1);
+  canvas->setTextColor(col);
+  canvas->setCursor(x0 + bw + 6, y + 1);
+  canvas->print(txt);
+#endif
+}
 
 // ===== 蜂鸣器（非阻塞三档渐进接近提示 + 美沃奇到位长鸣） =====
 static uint32_t buzz_off_ms = 0;
@@ -995,6 +1113,11 @@ static void draw_fullscreen_ok(float display_deg, const char *mode_lbl) {
   int deg_cy = num_y + 3;
   canvas->drawCircle(deg_cx, deg_cy, 3, COL_FACE_OK);
 
+  // 低电时在底部外沿给出醒目红色提醒
+  if (bat_pct >= 0 && !bat_usb && bat_pct <= BAT_LOW_PCT && ((millis() / 600) % 2 == 0)) {
+    draw_centered_text(canvas, "LOW BAT", 207, 1, COL_ERR);
+  }
+
   canvas->flush();
 }
 
@@ -1119,10 +1242,8 @@ static void draw_frame(float display_deg, float vial_deg, float target_err, int 
   canvas->drawFastVLine(CX, ty + track_h - 7, 5, COL_MARK);
   canvas->drawRoundRect(tx, ty, track_w, track_h, track_h / 2, COL_TRACK_ED);
 
-  // 到位时在气泡管下方补显示当前锁定的目标角（LEVEL 0 / MITER 45 / PLUMB 90）
-  if (leveled) {
-    draw_centered_text(canvas, mode_lbl, 173, 1, COL_SUB_OK);
-  }
+  // 气泡管下方显示实时电池电量图标与百分比
+  draw_battery_widget(173);
 
   canvas->flush();
 }
@@ -1139,6 +1260,13 @@ static void print_help() {
                 (LEVEL_MODE_AXIS && ENABLE_45_MODE) ? "/45" : "",
                 (LEVEL_MODE_AXIS && ENABLE_90_MODE) ? "/90" : "",
                 LEVEL_ENTER_DEG, invert_bubble ? 1 : 0);
+#if BAT_ADC_PIN >= 0
+  if (bat_pct >= 0) {
+    Serial.printf("电池检测：%.2f V (%s%d%%)\n", bat_v, bat_usb ? "USB/" : "", bat_pct);
+  } else {
+    Serial.printf("电池检测：未检测到分压电压 (GPIO%d 读数=%.2f V)\n", BAT_ADC_PIN, bat_v);
+  }
+#endif
   Serial.println("指令：6 = 六面全标定（静止自动采面，s 手动采面，q 退出）");
   Serial.println("      c = 快速水平归零 | i = 反转气泡方向 | 1/2/3 = 三姿零偏 | r = 清除校准 | d = 实时数据 | h = 帮助\n");
 }
@@ -1167,6 +1295,12 @@ void setup() {
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, HIGH);
   }
+#if BAT_ADC_PIN >= 0
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+  battery_sample_now();
+  bat_last_ms = millis();
+#endif
 
   Serial.begin(115200);
   delay(200);
@@ -1432,7 +1566,8 @@ void loop() {
   }
   in_level = now_level;
 
-  // 8. 刷新圆屏画面
+  // 8. 更新电量并刷新圆屏画面
+  battery_tick();
   draw_frame(display_deg, vial_deg, target_err, target_deg, in_level);
 
   // 9. 可选串口实时输出（输入 d 开启）
@@ -1440,9 +1575,9 @@ void loop() {
     uint32_t now = millis();
     if ((int32_t)(now - last_stream_ms) >= 150) {
       last_stream_ms = now;
-      Serial.printf("deg=%.2f  target=%d  err=%+.2f  level=%d  raw=(%+.3f,%+.3f,%+.3f)  g=(%+.3f,%+.3f,%+.3f)\n",
+      Serial.printf("deg=%.2f  target=%d  err=%+.2f  level=%d  bat=%.2fV(%d%%)  raw=(%+.3f,%+.3f,%+.3f)  g=(%+.3f,%+.3f,%+.3f)\n",
                     display_deg, target_deg, target_err, in_level ? 1 : 0,
-                    raw_ax, raw_ay, raw_az, fx, fy, fz);
+                    bat_v, bat_pct, raw_ax, raw_ay, raw_az, fx, fy, fz);
     }
   }
 

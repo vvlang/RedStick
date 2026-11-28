@@ -7,7 +7,14 @@
 #define TFT_CS    5
 #define TFT_DC    1
 #define TFT_RST   0
-#define TFT_BL    3          // 背光；若模块 BLK 已接 3V3，可改成 -1
+#define TFT_BL    -1         // 7 针圆屏无 BLK（背光常亮），释放 GPIO3 给电量检测；若 8 针屏接了 BLK 到 3，请改回 3 并把 BAT_ADC_PIN 改为 -1
+
+// 电池电量检测（复用 GPIO3 = ADC1_CH3）：ESP32 5V（开关后）──[5kΩ]── GPIO3 ──[5kΩ]── GND
+// 若未焊接分压电阻，改为 -1 关闭电量显示
+#define BAT_ADC_PIN       3
+#define BAT_DIV_RATIO     2.00f  // 1:1 等值分压系数（如两颗 5kΩ / 100kΩ；若与万用表有微小差异可微调）
+#define BAT_USB_THRESH_V  4.35f  // 超过该电压判定为 USB 供电
+#define BAT_LOW_PCT       15     // 低于该电量百分比标红闪烁提醒充电
 
 // MPU6050（I2C）。固件也能自动识别 ADXL345 / LIS3DH
 #define I2C_SDA   8
