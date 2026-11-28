@@ -20,6 +20,15 @@
 // 校准：GPIO7 短接到 GND 一下，或串口监视器发送 c（壳上没有这个键，可以不接）
 #define BTN_CAL   7
 
+// ===== 测量模式与目标角 =====
+// 1 = 沿尺身主轴模式（推荐）：数字、变绿、蜂鸣与横向气泡完全一致，平放或靠墙竖立都能用
+// 0 = 二维平放模式：以桌面双轴合成倾角为准（平放测整个台面）
+#define LEVEL_MODE_AXIS   1
+
+// 多目标角到位提示（仅在 LEVEL_MODE_AXIS = 1 时生效；0° 水平始终启用）
+#define ENABLE_90_MODE    1  // 竖直 90°（靠墙测铅垂）到位变绿 + 蜂鸣
+#define ENABLE_45_MODE    1  // 斜角 45° 到位变绿 + 蜂鸣
+
 // ===== 显示与气泡 =====
 // 屏幕安装方向：0=原始，1=转 90°，2=转 180°，3=转 270°
 // 画面上下颠倒就在 1 和 3 之间换
@@ -27,23 +36,49 @@
 #define SCREEN_W  240
 #define SCREEN_H  240
 #define CX        120
-#define CY        112
-#define RING_R    92
-#define BUBBLE_R  16
-#define DEG_TO_PX 18.0f      // 1° 对应多少像素；越大越灵敏
-#define MAX_OFFSET (RING_R - BUBBLE_R - 4)
+#define CY        120        // 表盘圆心（居中对齐，外圈刻度不被边缘裁切）
+#define RING_R    80         // 内表盘半径
+#define BUBBLE_R  11         // 气泡半径（像素）
+#define DEG_TO_PX 6.0f       // 气泡灵敏度：1° 对应多少像素（6.0 约 ±7° 满偏；越大越灵敏）
 
-// ===== 水平判定 =====
-#define LEVEL_ENTER_DEG  3.0f    // 倾角在 ±3° 以内算“水平”
-#define LEVEL_LEAVE_DEG  3.5f    // 超过 3.5° 才退出“水平”，避免在 3° 边缘来回跳、连响
-#define FILTER_ALPHA     0.88f   // 低通滤波，越接近 1 越稳、越慢
+// 0.1° 精度显示策略：
+// 1 = 接近目标角（±10° 内）自动显示 1 位小数（如 0.3° / 44.8° / 89.7°），大角度显示整数
+// 2 = 始终显示 1 位小数
+// 0 = 始终显示整数度
+#define DECIMAL_MODE      1
+
+// ===== 水平 / 到位判定 =====
+#define LEVEL_ENTER_DEG   1.0f   // 与目标角偏差在 ±1.0° 以内算“到位”（变绿 + 到位音）
+#define LEVEL_LEAVE_DEG   1.5f   // 超过 1.5° 才退出“到位”，避免在边缘来回跳、连响
+
+// ===== 滤波与自适应卡尔曼参数 =====
+// 卡尔曼滤波：静止时自动收紧抑制 0.1° 抖动，快速转动时自动放宽保持跟手
+#define KF_Q_STILL        0.0008f  // 静止时的过程噪声（越小越稳，越不易抖动）
+#define KF_Q_MOVE         0.08f    // 快速转动时的过程噪声（越大响应越快）
+#define KF_R_BASE         0.015f   // 基础观测噪声
+#define KF_MOVE_THRESH    0.045f   // 判定进入“快速移动”的加速度变化阈值（单位 g）
 
 // 刷入新固件后第一次开机，自动把当前姿态记为 0°（刷机前先把整机放平）
 // 设为 0 则保留上次的校准值
-#define AUTO_CAL_ON_FLASH 1
-#define AUTO_CAL_SETTLE_MS 2000  // 开机后等手离开、机身稳定再取样
+#define AUTO_CAL_ON_FLASH  1
+#define AUTO_CAL_SETTLE_MS 2000    // 开机后等手离开、机身稳定再取样
 
-// 传感器安装方向：气泡跑反了就改这里
+// 传感器安装方向：气泡跑反了或轴向转了 90° 就改这里
 #define INVERT_ROLL   0
 #define INVERT_PITCH  0
 #define SWAP_AXES     0
+
+// ===== 开机画面（Milwaukee Logo） =====
+#define BOOT_LOGO_ENABLE  1
+#define BOOT_LOGO_MS      1200   // 开机 Logo 显示时长（ms）
+#define BOOT_LOGO_BG      0xC945 // 经典美沃奇红 #C92A28（想改黑底红字可设 BG=0x0000, FG=0xC945）
+#define BOOT_LOGO_FG      0xFFFF // 纯白 Logo
+
+// ===== 蜂鸣：渐进接近提示 =====
+// 越接近目标角（0° / 45° / 90°），“滴”声越密；到位时放专属“哒—叮”到位音。
+// 有源蜂鸣器只有单一音调，靠「时长 + 快慢」做出层次。
+#define BEEP_CLICK_MS   22     // 接近提示的单次短滴时长（ms）
+#define BEEP_NEAR1_DEG  10.0f  // 进入慢速提示区的偏差角度
+#define BEEP_NEAR2_DEG  5.0f   // 进入快速提示区的偏差角度
+#define BEEP_GAP_SLOW   520    // 慢速间隔（ms）
+#define BEEP_GAP_FAST   190    // 快速间隔（ms）
