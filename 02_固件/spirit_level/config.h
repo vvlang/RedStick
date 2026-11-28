@@ -26,8 +26,8 @@
 #define LEVEL_MODE_AXIS   1
 
 // 多目标角到位提示（仅在 LEVEL_MODE_AXIS = 1 时生效；0° 水平始终启用）
-#define ENABLE_90_MODE    1  // 竖直 90°（靠墙测铅垂）到位变绿 + 蜂鸣
-#define ENABLE_45_MODE    1  // 斜角 45° 到位变绿 + 蜂鸣
+#define ENABLE_90_MODE    1  // 竖直 90°（靠墙测铅垂）到位全屏 OK + 蜂鸣
+#define ENABLE_45_MODE    0  // 斜角 45° 到位提示（默认关闭，仅水平 0° 与垂直 90° 触发全屏 OK；需要时改 1）
 
 // ===== 显示与气泡 =====
 // 屏幕安装方向：0=原始，1=转 90°，2=转 180°，3=转 270°

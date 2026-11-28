@@ -76,6 +76,7 @@ static uint32_t last_stream_ms = 0;
 static float shown_val_10 = 0.0f;   // 显示用 0.1° 滞回缓存（单位 0.1°）
 static float bubble_px_f = 0.0f;    // 气泡液体阻尼平滑位置（像素）
 static bool bubble_primed = false;
+static bool invert_bubble = (INVERT_BUBBLE != 0);  // 可通过串口 i 一键反转并永久存入 Flash
 
 // ===== 预计算静态刻度表（避免每帧重复算 60 次三角函数） =====
 struct TickLine {
@@ -394,6 +395,7 @@ static void load_offsets() {
   scale_x = prefs.getFloat("sx", 1.0f);
   scale_y = prefs.getFloat("sy", 1.0f);
   scale_z = prefs.getFloat("sz", 1.0f);
+  invert_bubble = prefs.getBool("invb", INVERT_BUBBLE != 0);
   if (scale_x < 0.7f || scale_x > 1.35f) scale_x = 1.0f;
   if (scale_y < 0.7f || scale_y > 1.35f) scale_y = 1.0f;
   if (scale_z < 0.7f || scale_z > 1.35f) scale_z = 1.0f;
@@ -426,7 +428,19 @@ static void save_offsets() {
   prefs.putFloat("vy", cal_vy);
   prefs.putFloat("vz", cal_vz);
   prefs.putFloat("vc", cal_c);
+  prefs.putBool("invb", invert_bubble);
   prefs.end();
+}
+
+static void toggle_bubble_direction() {
+  invert_bubble = !invert_bubble;
+  bubble_primed = false;
+  save_offsets();
+  beep(45);
+  Serial.printf("气泡方向已切换为：%s（已保存，断电不丢）\n",
+                invert_bubble ? "反向 (invert=1)" : "正向 (invert=0)");
+  show_status_screen("BUBBLE DIR", COL_TEXT, invert_bubble ? "INVERT: ON" : "INVERT: OFF", COL_MARK);
+  delay(450);
 }
 
 static inline void apply_bias_scale(float &ax, float &ay, float &az) {
@@ -934,15 +948,57 @@ static float quantize_tenth_hysteresis(float deg) {
   return shown_val_10 * 0.1f;
 }
 
+// ===== 全屏美沃奇风格「OK」锁定界面（水平 0° / 斜角 45° / 铅垂 90° 到位时全屏亮绿显示） =====
+static void draw_fullscreen_ok(float display_deg, const char *mode_lbl) {
+  // 1. 整屏亮绿底 + 双层黑色精密外环
+  canvas->fillScreen(COL_FACE_OK);
+  canvas->drawCircle(CX, CY, 113, COL_NUM);
+  canvas->drawCircle(CX, CY, 112, COL_NUM);
+  canvas->drawCircle(CX, CY, 111, COL_NUM);
+  canvas->drawCircle(CX, CY, 106, COL_SUB_OK);
+
+  // 2. 顶部黑色胶囊：显示当前锁定模式（LEVEL 0 / MITER 45 / PLUMB 90）
+  const int top_w = 116, top_h = 26;
+  canvas->fillRoundRect(CX - top_w / 2, 36, top_w, top_h, top_h / 2, COL_NUM);
+  draw_centered_text(canvas, mode_lbl, 41, 2, COL_FACE_OK);
+
+  // 3. 中央超大工业矢量「OK」（143x77 px，超粗高对比度、无像素锯齿）
+  // 字母 O
+  canvas->fillRoundRect(49, 80, 65, 77, 24, COL_NUM);
+  canvas->fillRoundRect(63, 94, 37, 49, 12, COL_FACE_OK);
+  // 字母 K（竖干 + 上斜杠 + 下斜杠）
+  canvas->fillRoundRect(127, 80, 15, 77, 4, COL_NUM);
+  canvas->fillTriangle(137, 116, 173, 80, 191, 80, COL_NUM);
+  canvas->fillTriangle(137, 116, 191, 80, 150, 121, COL_NUM);
+  canvas->fillTriangle(142, 117, 154, 108, 192, 157, COL_NUM);
+  canvas->fillTriangle(142, 117, 192, 157, 173, 157, COL_NUM);
+
+  // 4. 底部黑色胶囊：实时显示精确小数角度（如 0.0° / 45.0° / 90.0°）
+  float q = quantize_tenth_hysteresis(display_deg);
+  char num[12];
+  snprintf(num, sizeof(num), "%.1f", q);
+  const int bot_w = 96, bot_h = 28;
+  const int bot_y = 174;
+  canvas->fillRoundRect(CX - bot_w / 2, bot_y, bot_w, bot_h, bot_h / 2, COL_NUM);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  canvas->setTextSize(2);
+  canvas->getTextBounds(num, 0, 0, &x1, &y1, &w, &h);
+  int num_x = CX - ((int)w + 10) / 2 - x1;
+  int num_y = bot_y + 6;
+  canvas->setCursor(num_x, num_y);
+  canvas->setTextColor(COL_FACE_OK);
+  canvas->print(num);
+  // 小度数圆圈
+  int deg_cx = num_x + (int)w + 6;
+  int deg_cy = num_y + 3;
+  canvas->drawCircle(deg_cx, deg_cy, 3, COL_FACE_OK);
+
+  canvas->flush();
+}
+
 static void draw_frame(float display_deg, float vial_deg, float target_err, int target_deg, bool leveled) {
-  draw_static_rings(leveled);
-
-  // 中央表盘：到位变绿，未到位为浅色
-  uint16_t face = leveled ? COL_FACE_OK : COL_FACE_TILT;
-  canvas->fillCircle(CX, CY, RING_R, face);
-  canvas->drawCircle(CX, CY, RING_R, leveled ? COL_NUM : COL_RING);
-  canvas->drawCircle(CX, CY, RING_R - 2, leveled ? COL_NUM : COL_RING);
-
   // 模式标签文案
   const char *mode_lbl = "LEVEL";
 #if LEVEL_MODE_AXIS
@@ -953,16 +1009,21 @@ static void draw_frame(float display_deg, float vial_deg, float target_err, int 
   mode_lbl = "2D LEVEL";
 #endif
 
-  // 顶部区域：到位时显示醒目的美沃奇风格黑底亮绿「OK」胶囊徽章；未到位时显示目标角标签
+  // 达到水平/垂直/斜角锁定状态：切换为对标美沃奇的全屏亮绿「OK」画面！
   if (leveled) {
-    const int pw = 54, ph = 24;
-    const int px_pill = CX - pw / 2;
-    const int py_pill = 50;
-    canvas->fillRoundRect(px_pill, py_pill, pw, ph, ph / 2, COL_NUM);
-    draw_centered_text(canvas, "OK", py_pill + 5, 2, COL_MARK);
-  } else {
-    draw_centered_text(canvas, mode_lbl, 58, 1, COL_SUB_TILT);
+    draw_fullscreen_ok(display_deg, mode_lbl);
+    return;
   }
+
+  draw_static_rings(false);
+
+  // 中央表盘（未到位状态为浅灰白底）
+  canvas->fillCircle(CX, CY, RING_R, COL_FACE_TILT);
+  canvas->drawCircle(CX, CY, RING_R, COL_RING);
+  canvas->drawCircle(CX, CY, RING_R - 2, COL_RING);
+
+  // 顶部显示当前接近的目标角标签
+  draw_centered_text(canvas, mode_lbl, 58, 1, COL_SUB_TILT);
 
   // 决定是否显示小数位（0.1° 精度）
   float abs_err = fabsf(target_err);
@@ -1026,7 +1087,7 @@ static void draw_frame(float display_deg, float vial_deg, float target_err, int 
   //   ±15° ~ ±90°：自然贴靠在较高一端，永不跳变、永不反向
   const float max_offset = (track_w / 2.0f) - (float)BUBBLE_R - 3.0f;
   const float scale_deg = max_offset / DEG_TO_PX;
-  float signed_vial = INVERT_BUBBLE ? -vial_deg : vial_deg;
+  float signed_vial = invert_bubble ? -vial_deg : vial_deg;
   float target_bx = max_offset * tanhf(signed_vial / scale_deg);
   if (!bubble_primed) {
     bubble_px_f = target_bx;
@@ -1073,13 +1134,13 @@ static void print_help() {
   Serial.printf("轴比例  ：scale=(%.4f, %.4f, %.4f)\n", scale_x, scale_y, scale_z);
   Serial.printf("姿态补偿：%.3f deg  v=(%.4f,%.4f,%.4f)  c=%.5f\n",
                 cal_deg, cal_vx, cal_vy, cal_vz, cal_c);
-  Serial.printf("模式：%s  目标角：0%s%s  到位阈值：±%.1f°\n",
+  Serial.printf("模式：%s  目标角：0%s%s  到位阈值：±%.1f°  气泡反转：%d\n",
                 LEVEL_MODE_AXIS ? "尺身主轴" : "二维平放",
                 (LEVEL_MODE_AXIS && ENABLE_45_MODE) ? "/45" : "",
                 (LEVEL_MODE_AXIS && ENABLE_90_MODE) ? "/90" : "",
-                LEVEL_ENTER_DEG);
+                LEVEL_ENTER_DEG, invert_bubble ? 1 : 0);
   Serial.println("指令：6 = 六面全标定（静止自动采面，s 手动采面，q 退出）");
-  Serial.println("      c = 快速水平归零 | 1/2/3 = 三姿零偏 | r = 清除校准 | d = 实时数据 | h = 帮助\n");
+  Serial.println("      c = 快速水平归零 | i = 反转气泡方向 | 1/2/3 = 三姿零偏 | r = 清除校准 | d = 实时数据 | h = 帮助\n");
 }
 
 static bool try_reconnect_imu() {
@@ -1192,6 +1253,8 @@ void loop() {
     } else if (ch == 'c' || ch == 'C') {
       six_cal_active = false;
       calibrate_now();
+    } else if (ch == 'i' || ch == 'I') {
+      toggle_bubble_direction();
     } else if (ch == '1') {
       six_cal_active = false;
       capture_bias_pose(1);
